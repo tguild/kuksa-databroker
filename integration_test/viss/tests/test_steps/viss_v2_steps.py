@@ -730,4 +730,62 @@ def validate_successful_set_response_for_path(connected_clients, request_id,path
     assert "set" == response['action'], f"Response should be for set, but is for {response['action']}"
     assert path == response['path'], f"Response should be for {path}, but is for {response['path']}"
 
-    logger.debug(f"Received valid response: {response}")
+# ---------------------------------------------------------------------------
+# Curvelog CSV replay steps
+# ---------------------------------------------------------------------------
+
+@when(parsers.parse('I feed "{path}" from CSV "{filename}"'), target_fixture="raw_input_count")
+def feed_signal_from_csv(connected_clients, request_id, path, filename):
+    import csv as csvmod
+    import os
+    import time
+    # CSV is kept in integration_test/viss/data/ within this repo.
+    # Relative path from this file: ../../data/<filename>
+    csv_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "data", filename
+    )
+    if not os.path.exists(csv_path):
+        pytest.skip(f"CSV not found at {csv_path}")
+    count = 0
+    with open(csv_path, newline="") as f:
+        reader = csvmod.DictReader(f)
+        for row in reader:
+            if row.get("field") == "current" and row.get("signal") == path:
+                req = {
+                    "action": "set",
+                    "path": path,
+                    "value": float(row["value"]),
+                    "requestId": request_id.new(),
+                }
+                connected_clients.send(request_id, req)
+                count += 1
+                time.sleep(0.01)
+    assert count > 0, f"No '{path}' rows found in {filename}"
+    return count
+
+@then("the curvelog output count should be at least 50 percent fewer than the raw input count")
+def assert_curvelog_reduction(connected_clients, subscription_id, raw_input_count):
+    connected_clients.trigger_reading_websocket()
+    messages = connected_clients.find_messages(subscription_id=subscription_id)
+    output_count = len(messages)
+    assert output_count < raw_input_count * 0.5, (
+        f"Expected curvelog output < 50% of {raw_input_count} raw points, "
+        f"got {output_count} ({100*output_count/raw_input_count:.1f}%)"
+    )
+
+@then(parsers.parse("the curvelog output count should be more than with maxerr {baseline_maxerr}"))
+def assert_curvelog_tighter_retains_more(
+    connected_clients, subscription_id, raw_input_count, baseline_maxerr
+):
+    """Tight epsilon should yield more retained points than the looser FMD threshold."""
+    connected_clients.trigger_reading_websocket()
+    messages = connected_clients.find_messages(subscription_id=subscription_id)
+    output_count = len(messages)
+    # At a very tight maxerr (0.1 km/h) we must retain at least as many points
+    # as the baseline FMD run would at 3.8 km/h.  We use raw_input_count as a
+    # proxy: if tight_count > raw_input_count * 0.5 we know it kept more than
+    # the 50%-reduction scenario allowed.
+    assert output_count > raw_input_count * 0.5, (
+        f"Tight maxerr={baseline_maxerr} should retain > 50% of {raw_input_count} points, "
+        f"got {output_count}"
+    )

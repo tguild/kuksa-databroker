@@ -69,6 +69,7 @@ async-trait = "0.1.82"
 axum = { version = "0.6.20", optional = true, features = ["ws"] }
 chrono = { version = "0.4.31", optional = true, features = ["std"] }
 uuid = { version = "1.4.1", features = ["v4"] }
+geotab-curve = { path = "../lib/geotab-curve", optional = true }
 
 # OTEL
 opentelemetry = { version = "0.19.0", optional = true, features = ["rt-tokio", "trace", "metrics"] }
@@ -84,7 +85,7 @@ sd-notify = "0.4.1"
 default = ["tls"]
 tls = ["tonic/tls-ring", "kuksa-common/tls", "kuksa/tls"]
 jemalloc = ["dep:jemallocator"]
-viss = ["dep:axum", "dep:chrono"]
+viss = ["dep:axum", "dep:chrono", "dep:geotab-curve"]
 libtest = []
 otel = ["dep:chrono", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry-semantic-conventions", "dep:tracing-opentelemetry"]
 

@@ -13,257 +13,168 @@
 
 //! Curvelog subscription filter — VISS v2 §7 curvelog-filter-operation.
 //!
-//! Wraps a raw broker stream and applies the Ramer-Douglas-Peucker (RDP)
-//! algorithm to the numeric signal values.  Only points that deviate by more
-//! than `maxerr` from the straight-line segment between the last retained
-//! point and the current endpoint are forwarded to the subscriber.
+//! Wraps a raw broker stream and applies the Geotab curve algorithm
+//! (Ramer-Douglas-Peucker) to numeric signal values before forwarding events
+//! to the subscriber.  Only points that deviate by more than `maxerr` from
+//! the interpolated straight-line segment between retained anchor points are
+//! emitted.
 //!
-//! Algorithm reference:
-//!   Geotab open-source curve library (MPL-2.0)
-//!   <https://github.com/Geotab/curve>
+//! The algorithm is provided by the vendored `geotab-curve` crate
+//! (lib/geotab-curve, Mozilla Public License 2.0), the same library used in
+//! the Eclipse SDV Fleet Management Blueprint benchmark (Spreckley/ETAS, 2024)
+//! which demonstrated ~76% data reduction on vehicle speed at a 3.8 km/h
+//! error threshold.
 //!
-//!   VISSR reference implementation (Apache-2.0)
-//!   <https://github.com/w3c/automotive-viss2/blob/master/server/vissv2server/serviceMgr/curvelog.go>
-//!
-//! The VISS spec example:
+//! VISS subscribe request example:
 //!   `{"filter": {"type":"curvelog", "parameter":{"maxerr":"0.5","bufsize":"100"}}}`
 
-use std::collections::VecDeque;
 use std::time::SystemTime;
 
-use futures::stream::Stream;
-use futures::StreamExt;
+use chrono::{DateTime, Utc};
+use futures::{Stream, StreamExt};
+use geotab_curve::{Curve, DynamicScalarValueCurve, Sample, Save, ScalarValue, Valid};
 
 use super::types::{
-    Data, DataObject, DataPoint, Path, SubscriptionErrorEvent, SubscriptionEvent, SubscriptionId,
-    Value,
+    Data, DataObject, DataPoint, Error, Path, SubscriptionErrorEvent, SubscriptionEvent,
+    SubscriptionId, Timestamp, Value,
 };
 use crate::broker;
 
-/// A single (timestamp_ms, numeric_value) sample buffered for the RDP pass.
-#[derive(Clone, Copy)]
-struct Sample {
-    time_ms: f64,
-    value: f64,
+// ---------------------------------------------------------------------------
+// Sample type for the geotab-curve engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct VissSignalSample {
+    time: DateTime<Utc>,
+    value: f32,
+    save: bool,
 }
 
-/// State machine that applies RDP per subscription path.
-pub struct CurvelogState {
-    maxerr: f64,
-    bufsize: usize,
-    buf: VecDeque<Sample>,
-    /// The last sample that was forwarded to the subscriber.
-    last_sent: Option<Sample>,
-}
-
-impl CurvelogState {
-    pub fn new(maxerr: f64, bufsize: usize) -> Self {
-        Self {
-            maxerr,
-            bufsize: bufsize.max(2),
-            buf: VecDeque::with_capacity(bufsize.max(2)),
-            last_sent: None,
-        }
-    }
-
-    /// Feed a new raw sample.  Returns the samples that should be forwarded
-    /// after the RDP pass (may be empty if the buffer is not yet full and no
-    /// significant deviation is detected).
-    pub fn push(&mut self, time_ms: f64, value: f64) -> Vec<f64> {
-        self.buf.push_back(Sample { time_ms, value });
-
-        if self.buf.len() >= self.bufsize {
-            self.flush()
-        } else {
-            // Not enough data yet — only emit if the current tail already
-            // deviates too much from the last sent point.
-            if let Some(last) = self.last_sent {
-                let head = self.buf.front().copied().unwrap_or(last);
-                let tail = Sample { time_ms, value };
-                if perpendicular_error(last, tail, tail) > self.maxerr {
-                    return self.flush();
-                }
-                let _ = head; // suppress unused warning
-            }
-            vec![]
-        }
-    }
-
-    /// Force-flush remaining buffer (e.g. on stream end).
-    pub fn flush(&mut self) -> Vec<f64> {
-        if self.buf.is_empty() {
-            return vec![];
-        }
-
-        let samples: Vec<Sample> = self.buf.drain(..).collect();
-        let retained = rdp_reduce(&samples, self.maxerr);
-
-        // Update last_sent
-        if let Some(&last) = retained.last() {
-            self.last_sent = Some(samples[last]);
-        }
-
-        retained
-            .into_iter()
-            .map(|idx| samples[idx].value)
-            .collect()
+impl VissSignalSample {
+    fn new(time: DateTime<Utc>, value: f32) -> Self {
+        Self { time, value, save: false }
     }
 }
 
-/// Vertical (perpendicular in time-value space) error of `mid` relative to
-/// the segment `[first, last]`.  Matches the Geotab Rust implementation's
-/// default error metric.
-fn perpendicular_error(first: Sample, last: Sample, mid: Sample) -> f64 {
-    let dt = last.time_ms - first.time_ms;
-    if dt.abs() < f64::EPSILON {
-        // Degenerate segment — use absolute difference.
-        return (mid.value - first.value).abs();
-    }
-    // Interpolated value at mid.time_ms along the segment.
-    let t = (mid.time_ms - first.time_ms) / dt;
-    let interpolated = first.value + t * (last.value - first.value);
-    (mid.value - interpolated).abs()
+impl Sample for VissSignalSample {
+    fn time(&self) -> DateTime<Utc> { self.time }
+    fn set_time(&mut self, time: DateTime<Utc>) { self.time = time; }
 }
 
-/// Recursive Ramer-Douglas-Peucker.  Returns the indices within `samples`
-/// that should be retained.
-fn rdp_reduce(samples: &[Sample], maxerr: f64) -> Vec<usize> {
-    if samples.len() <= 2 {
-        return (0..samples.len()).collect();
-    }
-
-    let first = samples[0];
-    let last = *samples.last().unwrap();
-
-    let (max_err_idx, max_err) = samples[1..samples.len() - 1]
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (i + 1, perpendicular_error(first, last, *s)))
-        .fold((0, 0.0_f64), |(ai, ae), (i, e)| {
-            if e > ae { (i, e) } else { (ai, ae) }
-        });
-
-    if max_err > maxerr {
-        let mut left = rdp_reduce(&samples[..=max_err_idx], maxerr);
-        let right: Vec<usize> = rdp_reduce(&samples[max_err_idx..], maxerr)
-            .into_iter()
-            .skip(1) // avoid duplicate at split point
-            .map(|i| i + max_err_idx)
-            .collect();
-        left.extend(right);
-        left
-    } else {
-        vec![0, samples.len() - 1]
-    }
+impl Save for VissSignalSample {
+    fn is_save(&self) -> bool { self.save }
+    fn set_save(&mut self, save: bool) { self.save = save; }
 }
 
-/// Wraps a broker subscription stream and applies the curvelog filter.
+impl Valid for VissSignalSample {
+    fn is_valid(&self) -> bool { true }
+}
+
+impl ScalarValue<f32> for VissSignalSample {
+    fn value(&self) -> f32 { self.value }
+}
+
+// ---------------------------------------------------------------------------
+// Stream adapter
+// ---------------------------------------------------------------------------
+
+/// Wraps a broker subscription stream and applies the Geotab curvelog filter.
 ///
-/// The returned stream yields only the datapoints that survive the RDP pass.
 /// Non-numeric values (booleans, strings) are passed through unchanged.
+/// Numeric values are buffered and run through `DynamicScalarValueCurve::reduce`
+/// when the buffer is full; the final buffer is flushed when the stream ends.
 pub fn apply_curvelog_filter(
     subscription_id: SubscriptionId,
     stream: impl Stream<Item = Option<broker::EntryUpdates>> + Send + 'static,
     maxerr: f64,
     bufsize: usize,
 ) -> impl Stream<Item = Result<SubscriptionEvent, SubscriptionErrorEvent>> + Send + 'static {
-    let mut state = CurvelogState::new(maxerr, bufsize);
+    let mut curve: DynamicScalarValueCurve<VissSignalSample, f32> =
+        DynamicScalarValueCurve::with_capacity(bufsize.max(2));
+    let allowed_error = maxerr as f32;
 
     async_stream::stream! {
         tokio::pin!(stream);
 
         while let Some(item) = stream.next().await {
-            let ts: super::types::Timestamp = SystemTime::now().into();
             let sub_id = subscription_id.clone();
 
             match item {
                 None => {
                     yield Err(SubscriptionErrorEvent {
                         subscription_id: sub_id,
-                        error: super::types::Error::ServiceUnavailable,
-                        ts,
+                        error: Error::ServiceUnavailable,
+                        ts: now(),
                     });
                 }
                 Some(mut entry_updates) => {
                     let Some(update) = entry_updates.updates.pop() else {
                         yield Err(SubscriptionErrorEvent {
                             subscription_id: sub_id,
-                            error: super::types::Error::InternalServerError,
-                            ts,
+                            error: Error::InternalServerError,
+                            ts: now(),
                         });
                         continue;
                     };
 
-                    let (Some(path), Some(datapoint)) = (update.update.path, update.update.datapoint) else {
+                    let (Some(path), Some(datapoint)) =
+                        (update.update.path, update.update.datapoint)
+                    else {
                         yield Err(SubscriptionErrorEvent {
                             subscription_id: sub_id,
-                            error: super::types::Error::InternalServerError,
-                            ts,
+                            error: Error::InternalServerError,
+                            ts: now(),
                         });
                         continue;
                     };
 
-                    // Try to parse the value as f64 for curve filtering.
-                    // Non-numeric values are forwarded without filtering.
-                    let viss_dp: DataPoint = datapoint.clone().into();
-                    let raw_value_str = match &viss_dp.value {
-                        Value::Scalar(s) => s.clone(),
-                        _ => {
-                            // Non-scalar — pass through.
-                            yield Ok(SubscriptionEvent {
-                                subscription_id: sub_id,
-                                data: Data::Object(DataObject {
-                                    path: path.into(),
-                                    dp: datapoint.into(),
-                                }),
-                                ts,
-                            });
-                            continue;
-                        }
+                    // Extract scalar string value.
+                    let dp: DataPoint = datapoint.into();
+                    let Value::Scalar(raw_str) = &dp.value else {
+                        // Non-scalar — pass through unfiltered.
+                        yield Ok(SubscriptionEvent {
+                            subscription_id: sub_id,
+                            data: Data::Object(DataObject {
+                                path: path.into(),
+                                dp,
+                            }),
+                            ts: now(),
+                        });
+                        continue;
                     };
 
-                    match raw_value_str.parse::<f64>() {
-                        Err(_) => {
-                            // Non-numeric scalar — pass through.
-                            yield Ok(SubscriptionEvent {
-                                subscription_id: sub_id,
-                                data: Data::Object(DataObject {
-                                    path: path.into(),
-                                    dp: datapoint.into(),
-                                }),
-                                ts,
-                            });
-                        }
-                        Ok(numeric_value) => {
-                            let time_ms = {
-                                let t: super::types::Timestamp = SystemTime::now().into();
-                                // Use UNIX ms as floating-point time axis.
-                                SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs_f64() * 1000.0)
-                                    .unwrap_or(0.0)
-                            };
-                            let _ = time_ms; // used below
+                    let Ok(numeric) = raw_str.parse::<f32>() else {
+                        // Non-numeric scalar — pass through unfiltered.
+                        yield Ok(SubscriptionEvent {
+                            subscription_id: sub_id,
+                            data: Data::Object(DataObject {
+                                path: path.into(),
+                                dp,
+                            }),
+                            ts: now(),
+                        });
+                        continue;
+                    };
 
-                            let time_ms = SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64() * 1000.0)
-                                .unwrap_or(0.0);
+                    let sample = VissSignalSample::new(Utc::now(), numeric);
+                    curve.add_value(sample);
 
-                            let retained_values = state.push(time_ms, numeric_value);
-
-                            for retained_v in retained_values {
-                                let viss_path: Path = path.clone().into();
+                    if curve.is_full() {
+                        // run_on=true: carry unsaved tail into next buffer.
+                        // save_last=false: last point not forced (stream continues).
+                        if let Some(saved) = curve.reduce(allowed_error, true, false) {
+                            for s in saved {
                                 yield Ok(SubscriptionEvent {
                                     subscription_id: sub_id.clone(),
                                     data: Data::Object(DataObject {
-                                        path: viss_path,
+                                        path: path.clone().into(),
                                         dp: DataPoint {
-                                            value: Value::Scalar(retained_v.to_string()),
-                                            ts: SystemTime::now().into(),
+                                            value: Value::Scalar(s.value.to_string()),
+                                            ts: now(),
                                         },
                                     }),
-                                    ts: SystemTime::now().into(),
+                                    ts: now(),
                                 });
                             }
                         }
@@ -272,65 +183,109 @@ pub fn apply_curvelog_filter(
             }
         }
 
-        // Stream ended — flush any buffered samples.
-        let remaining = state.flush();
-        for v in remaining {
-            yield Ok(SubscriptionEvent {
-                subscription_id: subscription_id.clone(),
-                data: Data::Object(DataObject {
-                    path: Path::from("".to_string()),
-                    dp: DataPoint {
-                        value: Value::Scalar(v.to_string()),
-                        ts: SystemTime::now().into(),
-                    },
-                }),
-                ts: SystemTime::now().into(),
-            });
+        // Stream ended — flush remaining buffer, forcing last point saved.
+        if let Some(saved) = curve.reduce(allowed_error, false, true) {
+            for s in saved {
+                yield Ok(SubscriptionEvent {
+                    subscription_id: subscription_id.clone(),
+                    data: Data::Object(DataObject {
+                        path: Path::from("".to_string()),
+                        dp: DataPoint {
+                            value: Value::Scalar(s.value.to_string()),
+                            ts: now(),
+                        },
+                    }),
+                    ts: now(),
+                });
+            }
         }
     }
 }
 
+fn now() -> Timestamp {
+    SystemTime::now().into()
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (algorithm properties, no broker dependency)
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, TimeZone};
+
+    fn utc(sec: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap() + Duration::seconds(sec)
+    }
+
+    fn run_curve(points: &[(i64, f32)], maxerr: f32, bufsize: usize) -> Vec<f32> {
+        let mut curve: DynamicScalarValueCurve<VissSignalSample, f32> =
+            DynamicScalarValueCurve::with_capacity(bufsize);
+        let mut saved = vec![];
+        for &(t, v) in points {
+            curve.add_value(VissSignalSample::new(utc(t), v));
+            if curve.is_full() {
+                // run_on=true carries the unsaved tail into the next buffer.
+                if let Some(iter) = curve.reduce(maxerr, true, false) {
+                    saved.extend(iter.map(|s| s.value));
+                }
+            }
+        }
+        // Flush remainder, force-saving the last point.
+        if let Some(iter) = curve.reduce(maxerr, false, true) {
+            saved.extend(iter.map(|s| s.value));
+        }
+        saved
+    }
 
     #[test]
-    fn straight_line_reduces_to_endpoints() {
-        let mut state = CurvelogState::new(0.5, 10);
-        // Push a perfectly straight line — only endpoints should be retained.
-        for i in 0..10_u32 {
-            state.buf.push_back(Sample {
-                time_ms: i as f64,
-                value: i as f64 * 2.0,
-            });
-        }
-        let retained = state.flush();
-        assert_eq!(retained.len(), 2, "straight line should keep only endpoints");
-        assert!((retained[0] - 0.0).abs() < 1e-9);
-        assert!((retained[1] - 18.0).abs() < 1e-9);
+    fn straight_line_is_heavily_reduced() {
+        // 20 perfectly linear points through a 7-point buffer: only anchors
+        // survive across streaming windows.  Output must be << input length.
+        let pts: Vec<(i64, f32)> = (0..20).map(|i| (i, i as f32 * 2.0)).collect();
+        let saved = run_curve(&pts, 0.5, 7);
+        assert!(
+            saved.len() < pts.len() / 2,
+            "straight line poorly reduced ({} out of {}): {saved:?}",
+            saved.len(), pts.len()
+        );
     }
 
     #[test]
     fn spike_is_retained() {
-        let mut state = CurvelogState::new(0.5, 5);
-        // 0,0 -> 1,0 -> 2,10 -> 3,0 -> 4,0
-        state.buf.push_back(Sample { time_ms: 0.0, value: 0.0 });
-        state.buf.push_back(Sample { time_ms: 1.0, value: 0.0 });
-        state.buf.push_back(Sample { time_ms: 2.0, value: 10.0 }); // spike
-        state.buf.push_back(Sample { time_ms: 3.0, value: 0.0 });
-        state.buf.push_back(Sample { time_ms: 4.0, value: 0.0 });
-        let retained = state.flush();
-        // The spike at value=10 must be present.
-        assert!(retained.contains(&10.0), "spike should be retained: {retained:?}");
+        // Sharp spike in a 10-point series using a 7-point buffer.
+        // 50.0 against a 0.0 baseline far exceeds maxerr=0.5 and must survive.
+        let pts: Vec<(i64, f32)> = vec![
+            (0, 0.0), (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0),
+            (5, 50.0), (6, 50.0), (7, 0.0), (8, 0.0), (9, 0.0),
+        ];
+        let saved = run_curve(&pts, 0.5, 7);
+        assert!(saved.contains(&50.0), "spike missing from output: {saved:?}");
     }
 
     #[test]
-    fn rdp_endpoints_always_kept() {
-        let samples: Vec<Sample> = (0..8)
-            .map(|i| Sample { time_ms: i as f64, value: (i as f64).sin() })
-            .collect();
-        let indices = rdp_reduce(&samples, 0.01);
-        assert_eq!(indices[0], 0);
-        assert_eq!(*indices.last().unwrap(), samples.len() - 1);
+    fn speed_data_reduction_fmd_threshold() {
+        // FMD specifies 3.8 km/h epsilon for Vehicle.Speed.
+        // 30 nearly-constant-speed points through a 10-point buffer should reduce significantly.
+        let pts: Vec<(i64, f32)> = (0..30).map(|i| (i, 100.0_f32 + i as f32 * 0.05)).collect();
+        let saved = run_curve(&pts, 3.8, 10);
+        assert!(
+            saved.len() < pts.len() / 2,
+            "FMD 3.8 km/h should reduce 30 near-straight pts, got {}: {saved:?}",
+            saved.len()
+        );
+    }
+
+    #[test]
+    fn streaming_spike_retained_across_buffers() {
+        // Spike in the second buffer window must still survive end-to-end.
+        let pts: Vec<(i64, f32)> = vec![
+            (0, 0.0), (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0),   // window 1: flat
+            (5, 50.0), (6, 50.0), (7, 0.0), (8, 0.0), (9, 0.0), // window 2: spike
+        ];
+        let saved = run_curve(&pts, 0.5, 5);
+        assert!(saved.contains(&50.0), "spike across buffer boundary missing: {saved:?}");
+        assert!(saved.len() < pts.len(), "should reduce raw 10 pts: {saved:?}");
     }
 }
