@@ -21,6 +21,7 @@ Feature: VISS v2 Curvelog filter - FMD benchmark CSV replay
   Background:
     Given the VISS server is running
     Given the VISS client is connected via WebSocket
+    Given the Provider connected via gRPC
 
   # Benchmark: replay the Waterloo trip CSV into a curvelog subscription.
   # The FMD-recommended 3.8 km/h epsilon for Vehicle.Speed should produce

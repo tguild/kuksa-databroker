@@ -735,7 +735,7 @@ def validate_successful_set_response_for_path(connected_clients, request_id,path
 # ---------------------------------------------------------------------------
 
 @when(parsers.parse('I feed "{path}" from CSV "{filename}"'), target_fixture="raw_input_count")
-def feed_signal_from_csv(connected_clients, request_id, path, filename):
+def feed_signal_from_csv(connected_provider, path, filename):
     import csv as csvmod
     import os
     import time
@@ -746,20 +746,46 @@ def feed_signal_from_csv(connected_clients, request_id, path, filename):
     )
     if not os.path.exists(csv_path):
         pytest.skip(f"CSV not found at {csv_path}")
+
+    # Resolve signal ID via metadata lookup (required for PublishValuesRequest).
+    metadata_map = connected_provider.list_metadata(root_branch=path)
+    signal_id = None
+    if metadata_map:
+        for mid, meta in metadata_map.items():
+            if hasattr(meta, "path") and meta.path == path:
+                signal_id = mid
+                break
+    if signal_id is None:
+        pytest.skip(f"Signal '{path}' not found in broker metadata")
+
+    try:
+        from gen_proto.kuksa.val.v2 import types_pb2
+    except ImportError:
+        pytest.skip("gen_proto not available; skipping CSV provider feed")
+
+    # Claim the signal before publishing (required by kuksa-databroker).
+    connected_provider.send_provide_signal(
+        signals_sample_intervals={signal_id: types_pb2.SampleInterval(interval_ms=10)}
+    )
+    time.sleep(0.2)  # allow server to register claim
+
     count = 0
+    req_id = 0
     with open(csv_path, newline="") as f:
         reader = csvmod.DictReader(f)
         for row in reader:
             if row.get("field") == "current" and row.get("signal") == path:
-                req = {
-                    "action": "set",
-                    "path": path,
-                    "value": float(row["value"]),
-                    "requestId": request_id.new(),
-                }
-                connected_clients.send(request_id, req)
+                val = types_pb2.Value()
+                val.float = float(row["value"])
+                dp = types_pb2.Datapoint(value=val)
+                req_id += 1
+                connected_provider.send_publish_values(
+                    request_id=req_id,
+                    data_points={signal_id: dp},
+                )
                 count += 1
                 time.sleep(0.01)
+    time.sleep(0.5)  # allow final buffer flush before assertions
     assert count > 0, f"No '{path}' rows found in {filename}"
     return count
 

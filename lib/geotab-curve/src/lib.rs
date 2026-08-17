@@ -315,8 +315,8 @@ where
             return 0.0;
         }
 
-        let delta_x1 = (last_scalar.time() - first_scalar.time()).num_seconds() as f32;
-        let delta_x2 = (current_scalar.time() - first_scalar.time()).num_seconds() as f32;
+        let delta_x1 = (last_scalar.time() - first_scalar.time()).num_milliseconds() as f32;
+        let delta_x2 = (current_scalar.time() - first_scalar.time()).num_milliseconds() as f32;
 
         let delta_y1 = last_scalar.value() - first_scalar.value();
         let slope = delta_y1.into() / delta_x1;
@@ -394,8 +394,8 @@ where
             return 0.0;
         }
 
-        let delta_x1 = (last_scalar.time() - first_scalar.time()).num_seconds() as f32;
-        let delta_x2 = (current_scalar.time() - first_scalar.time()).num_seconds() as f32;
+        let delta_x1 = (last_scalar.time() - first_scalar.time()).num_milliseconds() as f32;
+        let delta_x2 = (current_scalar.time() - first_scalar.time()).num_milliseconds() as f32;
 
         let delta_y1 = last_scalar.value() - first_scalar.value();
         let slope = delta_y1.into() / delta_x1;

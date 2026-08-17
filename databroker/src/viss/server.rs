@@ -125,7 +125,7 @@ async fn handle_viss_v2<W, R>(
 {
     // Create a multi producer / single consumer channel, where the
     // single consumer will write to the socket.
-    let (sender, receiver) = mpsc::channel::<Message>(10);
+    let (sender, receiver) = mpsc::channel::<Message>(1000);
 
     let server = v2::server::Server::new(broker, authorization);
     let mut write_task = tokio::spawn(async move {
