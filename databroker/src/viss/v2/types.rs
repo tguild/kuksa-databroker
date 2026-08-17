@@ -200,6 +200,8 @@ pub enum Filter {
     Paths(PathsFilter),
     #[serde(rename = "timebased")]
     Timebased(TimebasedFilter),
+    #[serde(rename = "curvelog")]
+    Curvelog(CurvelogFilter),
 }
 
 #[derive(Deserialize)]
@@ -218,6 +220,38 @@ pub struct StaticMetadataFilter {
 #[serde(rename_all = "camelCase")]
 pub struct TimebasedFilter {
     pub parameter: Period,
+}
+
+/// VISS curvelog filter parameters (VISSv2 Core §7 curvelog-filter-operation).
+///
+/// `maxerr`  – maximum allowed perpendicular deviation (in signal units) before a
+///             point is considered significant and flushed.
+/// `bufsize` – number of raw samples to accumulate before running the RDP pass.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvelogFilter {
+    pub parameter: CurvelogParameters,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvelogParameters {
+    /// Maximum allowed error, in the same units as the signal value.
+    #[serde(deserialize_with = "de_f64_from_str")]
+    pub maxerr: f64,
+    /// Ring-buffer size (number of raw samples to collect before each RDP pass).
+    #[serde(deserialize_with = "de_usize_from_str")]
+    pub bufsize: usize,
+}
+
+fn de_f64_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let s = String::deserialize(d)?;
+    s.parse::<f64>().map_err(serde::de::Error::custom)
+}
+
+fn de_usize_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let s = String::deserialize(d)?;
+    s.parse::<usize>().map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]

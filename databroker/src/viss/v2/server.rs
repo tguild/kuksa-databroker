@@ -33,7 +33,7 @@ use crate::{
     permissions::{self, Permissions},
 };
 
-use super::{conversions, types::*};
+use super::{conversions, curvelog, types::*};
 
 #[tonic::async_trait]
 pub(crate) trait Viss: Send + Sync + 'static {
@@ -383,6 +383,12 @@ impl Viss for Server {
             None
         };
 
+        // Extract curvelog parameters before moving `request.filter`.
+        let curvelog_params = match &request.filter {
+            Some(Filter::Curvelog(cl)) => Some((cl.parameter.maxerr, cl.parameter.bufsize)),
+            _ => None,
+        };
+
         match broker.subscribe(entries, None, interval_ms).await {
             Ok(stream) => {
                 let subscription_id = SubscriptionId::new();
@@ -398,7 +404,18 @@ impl Viss for Server {
                     SubscriptionHandle::from(abort_handle),
                 );
 
-                let stream = convert_to_viss_stream(subscription_id.clone(), stream);
+                // Apply curvelog filter if requested; otherwise use the plain stream adapter.
+                let stream: Self::SubscribeStream = if let Some((maxerr, bufsize)) = curvelog_params
+                {
+                    Box::pin(curvelog::apply_curvelog_filter(
+                        subscription_id.clone(),
+                        stream,
+                        maxerr,
+                        bufsize,
+                    ))
+                } else {
+                    Box::pin(convert_to_viss_stream(subscription_id.clone(), stream))
+                };
 
                 Ok((
                     SubscribeSuccessResponse {
@@ -406,7 +423,7 @@ impl Viss for Server {
                         subscription_id,
                         ts: SystemTime::now().into(),
                     },
-                    Box::pin(stream),
+                    stream,
                 ))
             }
             Err(err) => Err(SubscribeErrorResponse {
