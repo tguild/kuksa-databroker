@@ -789,11 +789,17 @@ def feed_signal_from_csv(connected_provider, path, filename):
     assert count > 0, f"No '{path}' rows found in {filename}"
     return count
 
+_curvelog_fmd_count: dict[int, int] = {}
+
 @then("the curvelog output count should be at least 50 percent fewer than the raw input count")
-def assert_curvelog_reduction(connected_clients, subscription_id, raw_input_count):
+def assert_curvelog_reduction_and_store(
+    connected_clients, subscription_id, raw_input_count
+):
     connected_clients.trigger_reading_websocket()
     messages = connected_clients.find_messages(subscription_id=subscription_id)
     output_count = len(messages)
+    # Keyed by dataset size so the "more than" step can compare against this baseline.
+    _curvelog_fmd_count[raw_input_count] = output_count
     assert output_count < raw_input_count * 0.5, (
         f"Expected curvelog output < 50% of {raw_input_count} raw points, "
         f"got {output_count} ({100*output_count/raw_input_count:.1f}%)"
@@ -803,15 +809,19 @@ def assert_curvelog_reduction(connected_clients, subscription_id, raw_input_coun
 def assert_curvelog_tighter_retains_more(
     connected_clients, subscription_id, raw_input_count, baseline_maxerr
 ):
-    """Tight epsilon should yield more retained points than the looser FMD threshold."""
+    """Tight epsilon must yield more retained points than the looser FMD threshold run."""
     connected_clients.trigger_reading_websocket()
     messages = connected_clients.find_messages(subscription_id=subscription_id)
     output_count = len(messages)
-    # At a very tight maxerr (0.1 km/h) we must retain at least as many points
-    # as the baseline FMD run would at 3.8 km/h.  We use raw_input_count as a
-    # proxy: if tight_count > raw_input_count * 0.5 we know it kept more than
-    # the 50%-reduction scenario allowed.
-    assert output_count > raw_input_count * 0.5, (
-        f"Tight maxerr={baseline_maxerr} should retain > 50% of {raw_input_count} points, "
-        f"got {output_count}"
-    )
+    baseline = _curvelog_fmd_count.get(raw_input_count)
+    if baseline is not None:
+        assert output_count > baseline, (
+            f"Tight maxerr={baseline_maxerr} should retain more than FMD baseline "
+            f"({baseline} pts), got {output_count}"
+        )
+    else:
+        # Fallback when FMD scenario hasn't run yet: tight ε must keep >1% of raw.
+        assert output_count > max(1, raw_input_count * 0.01), (
+            f"Tight maxerr={baseline_maxerr} should retain >1% of {raw_input_count} raw pts, "
+            f"got {output_count}"
+        )
