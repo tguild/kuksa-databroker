@@ -222,11 +222,14 @@ pub struct TimebasedFilter {
     pub parameter: Period,
 }
 
-/// VISS curvelog filter parameters (VISSv2 Core §7 curvelog-filter-operation).
+/// Parameters of the VISS curve logging filter.
 ///
-/// `maxerr`  – maximum allowed perpendicular deviation (in signal units) before a
-///             point is considered significant and flushed.
-/// `bufsize` – number of raw samples to accumulate before running the RDP pass.
+/// `maxerr` is the largest allowed difference, in the signal's own unit, between
+/// a raw sample and the straight line through the samples that are sent.
+/// `bufsize` is the number of new samples collected before they are reduced
+/// and sent in one notification.
+///
+/// Both are strings in the VISS examples; plain JSON numbers are accepted too.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurvelogFilter {
@@ -236,22 +239,23 @@ pub struct CurvelogFilter {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurvelogParameters {
-    /// Maximum allowed error, in the same units as the signal value.
-    #[serde(deserialize_with = "de_f64_from_str")]
+    #[serde(deserialize_with = "de_number_or_string")]
     pub maxerr: f64,
-    /// Ring-buffer size (number of raw samples to collect before each RDP pass).
-    #[serde(deserialize_with = "de_usize_from_str")]
-    pub bufsize: usize,
+    #[serde(deserialize_with = "de_number_or_string")]
+    pub bufsize: f64,
 }
 
-fn de_f64_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    let s = String::deserialize(d)?;
-    s.parse::<f64>().map_err(serde::de::Error::custom)
-}
-
-fn de_usize_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
-    let s = String::deserialize(d)?;
-    s.parse::<usize>().map_err(serde::de::Error::custom)
+fn de_number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        String(String),
+    }
+    match NumberOrString::deserialize(d)? {
+        NumberOrString::Number(n) => Ok(n),
+        NumberOrString::String(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Deserialize)]
@@ -304,6 +308,8 @@ pub enum Data {
     Object(DataObject),
     #[allow(dead_code)]
     Array(Vec<DataObject>),
+    /// Several datapoints for one path, e.g. the points selected by a curvelog filter.
+    Series(DataSeries),
 }
 
 #[derive(Serialize)]
@@ -311,6 +317,13 @@ pub enum Data {
 pub struct DataObject {
     pub path: Path,
     pub dp: DataPoint,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSeries {
+    pub path: Path,
+    pub dp: Vec<DataPoint>,
 }
 
 #[derive(Serialize)]

@@ -383,9 +383,15 @@ impl Viss for Server {
             None
         };
 
-        // Extract curvelog parameters before moving `request.filter`.
         let curvelog_params = match &request.filter {
-            Some(Filter::Curvelog(cl)) => Some((cl.parameter.maxerr, cl.parameter.bufsize)),
+            Some(Filter::Curvelog(filter)) => Some(
+                curvelog::CurvelogParams::new(filter.parameter.maxerr, filter.parameter.bufsize)
+                    .map_err(|error| SubscribeErrorResponse {
+                        request_id: request_id.clone(),
+                        error,
+                        ts: SystemTime::now().into(),
+                    })?,
+            ),
             _ => None,
         };
 
@@ -404,17 +410,13 @@ impl Viss for Server {
                     SubscriptionHandle::from(abort_handle),
                 );
 
-                // Apply curvelog filter if requested; otherwise use the plain stream adapter.
-                let stream: Self::SubscribeStream = if let Some((maxerr, bufsize)) = curvelog_params
-                {
-                    Box::pin(curvelog::apply_curvelog_filter(
+                let stream: Self::SubscribeStream = match curvelog_params {
+                    Some(params) => Box::pin(curvelog::apply_curvelog_filter(
                         subscription_id.clone(),
                         stream,
-                        maxerr,
-                        bufsize,
-                    ))
-                } else {
-                    Box::pin(convert_to_viss_stream(subscription_id.clone(), stream))
+                        params,
+                    )),
+                    None => Box::pin(convert_to_viss_stream(subscription_id.clone(), stream)),
                 };
 
                 Ok((

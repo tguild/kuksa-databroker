@@ -1,59 +1,64 @@
 #
-# Curvelog filter integration test using real trip data from the
-# Eclipse SDV Fleet Management Blueprint benchmark (Spreckley/ETAS, 2024).
+# Curvelog filter integration tests using recorded Vehicle.Speed data.
 #
-# The CSV file (signalsCovesaCvRecording.csv) was contributed by Ted Guild
-# (tguild, Geotab) as PR #49 to eclipse-sdv-blueprints/fleet-management.
-# It contains ~472 Vehicle.Speed samples at ~1 Hz from a neighbourhood
-# delivery route in Waterloo, ON.
+# Datasets (see data/README.md):
+#   signalsCovesaCvRecording.csv  472 samples at ~1 Hz, delivery route in Waterloo, ON
+#                                 (Eclipse SDV Fleet Management Blueprint).
+#   vehicleSpeedRemotiveLabs.csv  13,520 samples at 50 Hz, RemotiveLabs night drive
+#                                 (COVESA cdsp example, CC-BY 4.0).
 #
-# The Geotab Fleet Management Data (FMD) spec recommends a curvelog error
-# threshold of 3.8 km/h for Vehicle.Speed, matching the benchmark parameters.
+# 3.8 km/h is the error threshold the COVESA Fleet Management Data group
+# recommends for Vehicle.Speed.
 #
-# References:
-#   Geotab curve library (MPL-2.0): https://github.com/Geotab/curve
-#   Eclipse SDV Fleet Blueprint:    https://github.com/eclipse-sdv-blueprints/fleet-management
-#   COVESA FMD signal parameters:   https://docs.google.com/spreadsheets/d/1FMtSLhJy1REgadlnSwAqPX7r57rqdLYyw4W7ZsWyg8E
+# Each replay also opens an unfiltered subscription, so the test can rebuild
+# the signal from the curvelog points and check every raw sample against maxerr.
 #
 
-Feature: VISS v2 Curvelog filter - FMD benchmark CSV replay
+Feature: VISS v2 Curvelog filter - recorded drive replay
 
   Background:
     Given the VISS server is running
     Given the VISS client is connected via WebSocket
     Given the Provider connected via gRPC
 
-  # Benchmark: replay the Waterloo trip CSV into a curvelog subscription.
-  # The FMD-recommended 3.8 km/h epsilon for Vehicle.Speed should produce
-  # at least 50% data reduction compared to the raw 1 Hz sample rate.
   @MustHave
   Scenario: Vehicle.Speed curvelog replay at FMD threshold produces significant reduction
     When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr 3.8 and bufsize 50
     Then I should receive a valid subscribe response
+    When I also subscribe to "Vehicle.Speed" without a filter
     When I feed "Vehicle.Speed" from CSV "signalsCovesaCvRecording.csv"
     Then the curvelog output count should be at least 50 percent fewer than the raw input count
+    And every raw sample should be within 3.8 of the curvelog output
 
-  # Verify that a tight epsilon retains more points than the FMD threshold.
   @ShouldHave
   Scenario: Tighter maxerr retains more points than FMD threshold
     When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr 0.1 and bufsize 50
     Then I should receive a valid subscribe response
+    When I also subscribe to "Vehicle.Speed" without a filter
     When I feed "Vehicle.Speed" from CSV "signalsCovesaCvRecording.csv"
     Then the curvelog output count should be more than with maxerr 3.8
+    And every raw sample should be within 0.1 of the curvelog output
 
-  # RemotiveLabs "Night drive to Luftkastellet" — 13,520 samples at 20ms (50Hz), 0-87 km/h.
-  # Source: COVESA/cdsp IoTDB downsample example; VSS Vehicle.Speed; CC-BY 4.0 via RemotiveLabs.
-  # At 50Hz the FMD 3.8 km/h threshold should still provide substantial data reduction.
+  # At 50 Hz the same threshold should still give a large reduction.
   @MustHave
   Scenario: RemotiveLabs 50Hz drive replay at FMD threshold produces significant reduction
     When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr 3.8 and bufsize 100
     Then I should receive a valid subscribe response
+    When I also subscribe to "Vehicle.Speed" without a filter
     When I feed "Vehicle.Speed" from CSV "vehicleSpeedRemotiveLabs.csv"
     Then the curvelog output count should be at least 50 percent fewer than the raw input count
+    And every raw sample should be within 3.8 of the curvelog output
 
   @ShouldHave
   Scenario: RemotiveLabs 50Hz drive tighter maxerr retains more points than FMD threshold
     When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr 0.1 and bufsize 100
     Then I should receive a valid subscribe response
+    When I also subscribe to "Vehicle.Speed" without a filter
     When I feed "Vehicle.Speed" from CSV "vehicleSpeedRemotiveLabs.csv"
     Then the curvelog output count should be more than with maxerr 3.8
+    And every raw sample should be within 0.1 of the curvelog output
+
+  @MustHave
+  Scenario: Curvelog with a negative maxerr is rejected
+    When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr -1 and bufsize 10
+    Then I should receive an error response with number 400 and reason "bad_request"
